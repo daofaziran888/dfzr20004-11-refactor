@@ -1,7 +1,9 @@
 """跨模块编排路由：提供端到端业务视图 API。"""
 from __future__ import annotations
 
-from fastapi import APIRouter
+from typing import Any
+
+from fastapi import APIRouter, Body
 
 from app.services import pipeline
 
@@ -36,3 +38,15 @@ def route_safety(route_id: int):
 def manifest_delivery_check(manifest_id: int):
     """运单装卸核验：运单→航次→卸货交接。"""
     return pipeline.manifest_delivery_check(manifest_id)
+
+@router.post("/voyage/{voyage_id}/departure-review")
+def departure_review(voyage_id: int, payload: dict[str, Any] | None = Body(default=None)):
+    """发航复核：凭航线统一研判依据承认或暂缓已排航次，并留存本次依据。"""
+    decision = (payload or {}).get("decision")
+    return pipeline.departure_review(voyage_id, decision)
+
+
+@router.get("/voyage/{voyage_id}/departure-reviews")
+def departure_reviews(voyage_id: int):
+    """查询航次的全部发航复核记录，各次采用的依据分别可回查。"""
+    return pipeline.get_departure_reviews(voyage_id)

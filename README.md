@@ -77,3 +77,18 @@ npm run dev
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
 
+## 航线安全研判与发航复核
+
+- `app/services/route_risk.py` 是航线风险条件的唯一来源：采集水位、气象、禁限航
+  三类记录一次，得出 `safe_to_navigate`、`warnings` 和可回查的 `risk_basis`
+  （含 `basis_id` 与逐条 `evidence`）。航线安全状态与航次全程跟踪都引用它，
+  不再各自拼条件。
+- 航线不存在时 `GET /api/pipeline/route/{id}/safety` 仍返回
+  `{found: false, route_id}`；航次未关联航线时全程跟踪不补出风险段，
+  `risk_basis` 为 `null`。
+- 发航复核：`POST /api/pipeline/voyage/{id}/departure-review`（可选
+  `{"decision": "承认"|"暂缓"}`）凭当次研判依据承认或暂缓已排定航次；
+  每次复核都把依据快照、原排期和结论追加进航次的 `发航复核记录`，
+  用 `GET /api/pipeline/voyage/{id}/departure-reviews` 可分别回查。
+  航次状态不会被复核改写。
+

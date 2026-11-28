@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.services.route_risk import assess_route_risk
 from app.store import store
 
 
@@ -59,10 +60,12 @@ def voyage_full_track(voyage_id: int) -> dict[str, Any]:
     incident_logs = _rows_by_field("incident_log", "voyage_id", voyage_id)
     ais_tracks = _rows_by_field("ais_track", "voyage_id", voyage_id)
 
-    # 水位和气象关联航线
-    water_gauges = _rows_by_field("water_gauge", "route_id", route_id) if route_id else []
-    weather_alerts = _rows_by_field("weather_alert", "route_id", route_id) if route_id else []
-    season_bans = _rows_by_field("season_ban", "route_id", route_id) if route_id else []
+    # 水位、气象、禁限航记录与风险结论统一取自同一份航线研判依据。
+    # 航线缺失或航次未关联航线时，不产生也不补出风险段。
+    risk = assess_route_risk(route_id) if route_id else None
+    water_gauges = risk["water_gauges"] if risk else []
+    weather_alerts = risk["weather_alerts"] if risk else []
+    season_bans = risk["season_bans"] if risk else []
 
     chain = []
     if vessel:
@@ -102,6 +105,7 @@ def voyage_full_track(voyage_id: int) -> dict[str, Any]:
         "voyage_id": voyage_id,
         "vessel_id": vessel_id,
         "route_id": route_id,
+        "risk_basis": risk["risk_basis"] if risk and risk["found"] else None,
         "summary": {
             "vessel_name": vessel.get("船名", "—") if vessel else "—",
             "route_from": route.get("起点港", "—") if route else "—",
@@ -173,34 +177,104 @@ def cargo_damage_trace(damage_id: int) -> dict[str, Any]:
 # ── 航线水位气象联动 ─────────────────────────────────────────────────
 
 def route_safety_status(route_id: int) -> dict[str, Any]:
-    """航线安全状态：水位监测 + 气象预警 + 禁限航。"""
+    """航线安全状态：水位监测 + 气象预警 + 禁限航。
+
+    结论、原因和三类记录都来自同一份研判依据，不再在此另拼条件。
+    """
     route = _find_one("route", route_id)
     if not route:
         return {"found": False, "route_id": route_id}
 
-    water_gauges = _rows_by_field("water_gauge", "route_id", route_id)
-    weather_alerts = _rows_by_field("weather_alert", "route_id", route_id)
-    season_bans = _rows_by_field("season_ban", "route_id", route_id)
+    return assess_route_risk(route_id)
 
-    has_warning = any(w.get("当前水位", "") == "超警戒" for w in water_gauges)
-    has_alert = any(a.get("status") == "已确认" for a in weather_alerts)
-    has_ban = any(b.get("status") == "已确认" for b in season_bans)
+
+# ── 发航复核 ─────────────────────────────────────────────────────────
+
+def departure_review(voyage_id: int, decision: str | None = None) -> dict[str, Any]:
+    """办理发航复核：凭统一研判依据承认或暂缓已排定航次。
+
+    每次复核都把当时的依据快照、原排期和结论一起留存，
+    后续发布/撤回不会改写历史复核记录。
+    """
+    voyage = _find_one("voyage", voyage_id)
+    if not voyage:
+        return {"found": False, "ok": False, "voyage_id": voyage_id,
+                "message": f"航次 {voyage_id} 不存在或已归档"}
+
+    if voyage.get("status") not in ("已确认", "已排定"):
+        return {"found": True, "ok": False, "voyage_id": voyage_id,
+                "message": "航次尚未排定，不能办理发航复核"}
+
+    route_id = voyage.get("route_id")
+    risk = assess_route_risk(route_id) if route_id else None
+    if risk is None or not risk["found"]:
+        return {"found": False, "ok": False, "voyage_id": voyage_id,
+                "route_id": route_id, "message": "航次未关联有效航线，无法办理发航复核"}
+
+    expected = "承认" if risk["safe_to_navigate"] else "暂缓"
+    if decision and decision != expected:
+        return {"found": True, "ok": False, "voyage_id": voyage_id,
+                "route_id": route_id, "decision": expected,
+                "risk_basis": risk["risk_basis"],
+                "message": f"当前风险依据不支持「{decision}」，应为「{expected}」"}
+
+    reviews = voyage.setdefault("发航复核记录", [])
+    schedule = {
+        "计划开航": voyage.get("计划开航"),
+        "预计到达": voyage.get("预计到达"),
+    }
+    # 原排期只在首次复核时留档，后续改期不覆盖。
+    voyage.setdefault("原排期", dict(schedule))
+
+    record = {
+        "序号": len(reviews) + 1,
+        "voyage_id": voyage_id,
+        "route_id": route_id,
+        "decision": expected,
+        "safe_to_navigate": risk["safe_to_navigate"],
+        "basis_id": risk["risk_basis"]["basis_id"],
+        "risk_basis": risk["risk_basis"],
+        "原排期": dict(voyage["原排期"]),
+        "复核时排期": schedule,
+    }
+    reviews.append(record)
+
+    voyage["最近发航复核"] = {
+        "序号": record["序号"],
+        "decision": expected,
+        "basis_id": record["basis_id"],
+    }
+    voyage["发航复核结论"] = expected
+    voyage["发航复核依据"] = risk["risk_basis"]
 
     return {
         "found": True,
+        "ok": True,
+        "voyage_id": voyage_id,
         "route_id": route_id,
-        "route_from": route.get("起点港", "—"),
-        "route_to": route.get("终点港", "—"),
-        "safe_to_navigate": not (has_warning or has_alert or has_ban),
-        "water_gauges": water_gauges,
-        "weather_alerts": weather_alerts,
-        "season_bans": season_bans,
-        "warnings": [
-            *(f"水位超警戒: {w.get('监测站点')}" for w in water_gauges if w.get('当前水位') == '超警戒'),
-            *(f"气象预警: {a.get('预警类型')}-{a.get('预警等级')}" for a in weather_alerts if a.get('status') == '已确认'),
-            *(f"禁限航: {b.get('禁航河段')}" for b in season_bans if b.get('status') == '已确认'),
-        ],
+        "decision": expected,
+        "risk_basis": risk["risk_basis"],
+        "review": record,
+        "原排期": voyage["原排期"],
+        "message": f"航次已{expected}",
     }
+
+
+def get_departure_reviews(voyage_id: int) -> dict[str, Any]:
+    """查询某航次的全部发航复核记录，各次依据分别可回查。"""
+    voyage = _find_one("voyage", voyage_id)
+    if not voyage:
+        return {"found": False, "voyage_id": voyage_id, "reviews": []}
+    return {
+        "found": True,
+        "voyage_id": voyage_id,
+        "原排期": voyage.get("原排期"),
+        "reviews": voyage.get("发航复核记录", []),
+    }
+
+
+def voyage_departure_reviews(voyage_id: int) -> dict[str, Any]:
+    return get_departure_reviews(voyage_id)
 
 
 # ── 运单卸货交接核验 ─────────────────────────────────────────────────
